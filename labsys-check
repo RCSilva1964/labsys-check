@@ -1,4 +1,5 @@
 #!/bin/bash
+# Labsys system health and consistency checker
 
 status_ok()
 {
