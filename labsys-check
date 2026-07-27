@@ -1,0 +1,331 @@
+#!/bin/bash
+
+status_ok()
+{
+    printf '%-24s%s\n' "$1" "OK"
+}
+
+status_fail()
+{
+    printf '%-24s%s\n' "$1" "FAILED"
+}
+
+get_version()
+{
+    local command="$1"
+
+    case "$command" in
+        gcc)
+            gcc -dumpfullversion -dumpversion
+            ;;
+
+        clang)
+            clang --version |
+            sed -n '1s/^clang version \([^ ]*\).*/\1/p'
+            ;;
+
+        rustc)
+            rustc --version |
+            awk '{print $2}'
+            ;;
+
+        cargo)
+            cargo --version |
+            awk '{print $2}'
+            ;;
+
+        cmake)
+            cmake --version |
+            awk 'NR == 1 {print $3}'
+            ;;
+
+        git)
+            git --version |
+            awk '{print $3}'
+            ;;
+
+        nvim)
+            nvim --version |
+            sed -n '1s/^NVIM v//p'
+            ;;
+
+        clangd)
+            clangd --version |
+            sed -n '1s/^clangd version \([^ ]*\).*/\1/p'
+            ;;
+
+        rust-analyzer)
+            rust-analyzer --version |
+            sed -n 's/^rust-analyzer \([^ -]*\).*/\1/p'
+            ;;
+
+        rg)
+            rg --version |
+            awk 'NR == 1 {print $2}'
+            ;;
+
+        lazygit)
+            lazygit --version |
+            awk -F'version=' '{print $2}' |
+            cut -d',' -f1
+            ;;
+
+        tree-sitter)
+            tree-sitter --version |
+            awk '{print $2}'
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+}
+
+
+get_inventory_version()
+{
+    local package="$1"
+
+    awk -F '\t' -v package="$package" '
+        $1 == package {
+            print $2
+            exit
+        }
+    ' /var/lib/labsys/packages.tsv 2>/dev/null
+}
+
+
+show_component()
+{
+    local name="$1"
+    local command="$2"
+    local package="$3"
+
+    local runtime_version
+    local inventory_version
+    local status
+
+    if ! command -v "$command" >/dev/null 2>&1; then
+        printf '%-20s %-13s %-13s %s\n' \
+            "$name" "-" "-" "MISSING"
+
+        failures=$((failures + 1))
+        return
+    fi
+
+    runtime_version="$(get_version "$command")"
+
+    if [ -z "$runtime_version" ]; then
+        runtime_version="UNKNOWN"
+    fi
+
+    inventory_version="$(get_inventory_version "$package")"
+
+    if [ -z "$inventory_version" ]; then
+        printf '%-20s %-13s %-13s %s\n' \
+            "$name" "$runtime_version" "-" "UNTRACKED"
+
+        failures=$((failures + 1))
+        return
+    fi
+
+    if [ "$runtime_version" = "$inventory_version" ]; then
+        status="OK"
+    else
+        status="MISMATCH"
+        failures=$((failures + 1))
+    fi
+
+    printf '%-20s %-13s %-13s %s\n' \
+        "$name" \
+        "$runtime_version" \
+        "$inventory_version" \
+        "$status"
+}
+
+
+section()
+{
+    printf '\n%s\n' "$1"
+    printf '%s\n' "$2"
+}
+
+failures=0
+
+
+printf '\n'
+printf 'LABSYS SYSTEM CHECK\n'
+printf '===================\n'
+
+
+section "System" "------"
+
+printf '%-24s%s\n' "Hostname" "$(hostname)"
+printf '%-24s%s\n' "Kernel" "$(uname -r)"
+printf '%-24s%s\n' "Architecture" "$(uname -m)"
+
+
+section "Toolchains" "----------"
+
+printf '%-20s %-13s %-13s %s\n' \
+    "Component" "Runtime" "Inventory" "Status"
+
+show_component "GCC" gcc gcc
+show_component "Clang" clang llvm-project
+show_component "Rust" rustc rust
+show_component "Cargo" cargo rust
+show_component "CMake" cmake cmake
+
+
+section "Development" "-----------"
+
+printf '%-20s %-13s %-13s %s\n' \
+    "Component" "Runtime" "Inventory" "Status"
+
+show_component "Git" git git
+show_component "Neovim" nvim neovim
+show_component "clangd" clangd llvm-project
+show_component "rust-analyzer" rust-analyzer rust-analyzer
+show_component "ripgrep" rg ripgrep
+show_component "Lazygit" lazygit lazygit
+show_component "Tree-sitter" tree-sitter tree-sitter
+
+
+section "Kernel" "------"
+
+if [ -r /proc/config.gz ]; then
+    status_ok "Running config"
+else
+    status_fail "Running config"
+    ((failures++))
+fi
+
+if [ -d "/lib/modules/$(uname -r)" ]; then
+    status_ok "Kernel modules"
+else
+    status_fail "Kernel modules"
+    ((failures++))
+fi
+
+
+if [ -f /root/config-linux-6.18.10-rescue ]; then
+    status_ok "Rescue config"
+else
+    printf '%-24s%s\n' "Rescue config" "NOT FOUND"
+fi
+
+
+section "Network" "-------"
+
+if ip route | grep -q '^default '; then
+    status_ok "Default route"
+else
+    status_fail "Default route"
+    ((failures++))
+fi
+
+if getent hosts kernel.org >/dev/null 2>&1; then
+    status_ok "DNS"
+else
+    status_fail "DNS"
+    ((failures++))
+fi
+
+
+section "Systemd" "-------"
+
+failed_units="$(systemctl --failed --no-legend 2>/dev/null | wc -l)"
+
+printf '%-24s%s\n' "Failed units" "$failed_units"
+
+if [ "$failed_units" -gt 0 ]; then
+    ((failures++))
+fi
+
+
+
+
+
+section "Storage" "-------"
+
+
+df -h / | awk '
+NR == 2 {
+    printf "%-24s%s\n", "Root usage", $5
+    printf "%-24s%s\n", "Root free", $4 
+}'
+
+
+root_usage="$(df --output=pcent / | tail -1 | tr -dc '0-9')"
+
+if [ "$root_usage" -ge 90 ]; then
+    printf '%-24s%s\n' "Storage status" "CRITICAL"
+    ((failures++))
+elif [ "$root_usage" -ge 80 ]; then
+    printf '%-24s%s\n' "Storage status" "WARNING"
+else
+    status_ok "Storage status"
+fi
+
+
+section "Labsys" "------"
+
+if [ -r /var/lib/labsys/packages.tsv ]; then
+    packages="$(wc -l < /var/lib/labsys/packages.tsv)"
+
+    printf '%-24s%s\n' "Components" "$packages"
+
+    duplicates="$(
+        cut -f1 /var/lib/labsys/packages.tsv |
+        sort |
+        uniq -d |
+        wc -l
+    )"
+
+    printf '%-24s%s\n' "Duplicate entries" "$duplicates"
+
+    if [ "$duplicates" -gt 0 ]; then
+        failures=$((failures + 1))
+    fi
+
+    malformed="$(
+        awk -F '\t' '
+            NF != 2 || $1 == "" || $2 == "" {
+                count++
+            }
+
+            END {
+                print count + 0
+            }
+        ' /var/lib/labsys/packages.tsv
+    )"
+
+    printf '%-24s%s\n' "Malformed entries" "$malformed"
+
+    if [ "$malformed" -gt 0 ]; then
+        failures=$((failures + 1))
+    fi
+else
+    printf '%-24s%s\n' "Components database" "MISSING"
+    failures=$((failures + 1))
+fi
+
+
+if [ -x /opt/labsys/bin/labsys-check-updates ]; then
+    status_ok "Update checker"
+else
+    status_fail "Update checker"
+    failures=$((failures + 1))
+fi
+
+
+section "Result" "------"
+
+if [ "$failures" -eq 0 ]; then
+    printf 'LABSYS-BASE READY\n'
+    exit 0
+else
+    printf 'LABSYS-BASE: %d problem(s) detected\n' "$failures"
+    exit 1
+fi
+
